@@ -12,9 +12,10 @@ from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QHBoxLayout, QVBoxLayout,
     QGridLayout, QLabel, QPushButton, QFrame, QProgressBar,
     QListWidget, QListWidgetItem, QStackedWidget, QButtonGroup,
-    QTableWidget, QTableWidgetItem, QHeaderView, QFileDialog, QMessageBox
+    QTableWidget, QTableWidgetItem, QHeaderView, QFileDialog, QMessageBox,
+    QSlider
 )
-from PySide6.QtCore import Qt, QTimer, QDateTime, QThread, Signal, QUrl
+from PySide6.QtCore import Qt, QTimer, QDateTime, QThread, Signal, QUrl, QEvent
 from PySide6.QtGui import QPixmap, QImage, QColor, QDesktopServices
 
 
@@ -163,6 +164,14 @@ class MainWindow(QMainWindow):
         self.model_path = os.path.join("models", "helmet_yolo26_pt.pt")
         self.current_location_name = "위치 조회 중..."
 
+        # 실시간 줌 & 화면 이동(Pan) 상태 변수
+        self.zoom_factor = 1.0
+        self.pan_offset_x = 0.0  # 정규화된 중심 오프셋 (-0.5 ~ 0.5)
+        self.pan_offset_y = 0.0
+        self.is_panning = False
+        self.last_mouse_pos = None
+        self.latest_qimage = None
+
         # 확대 캡처 저장 폴더 생성
         self.capture_dir = os.path.abspath("captures")
         os.makedirs(self.capture_dir, exist_ok=True)
@@ -236,13 +245,12 @@ class MainWindow(QMainWindow):
         sidebar = self._create_sidebar()
         main_layout.addWidget(sidebar)
 
-        # 3. 오른쪽 메인 콘텐츠 페이지 등록
+        # 3. 오른쪽 메인 콘텐츠 페이지 등록 (설정 탭 제거됨)
         self.monitoring_page = self._create_monitoring_page()
         self.history_page = self._create_history_page()
 
         self.pages.addWidget(self.monitoring_page)   # index 0: 실시간 모니터링
         self.pages.addWidget(self.history_page)      # index 1: 통계 및 이력
-        self.pages.addWidget(self._create_placeholder_page("⚙ YOLO 모델 및 카메라 설정 (준비 중)"))  # index 2
 
         main_layout.addWidget(self.pages, 1)
 
@@ -260,6 +268,25 @@ class MainWindow(QMainWindow):
 
         # 초기 상태 (정상 모드)
         self.update_detection_data(wearing=0, not_wearing=0)
+
+    # ---------------------------------------------------------
+    # 공통 버튼 스타일 헬퍼
+    # ---------------------------------------------------------
+    def _action_btn_style(self, bg_color: str, hover_color: str) -> str:
+        return f"""
+            QPushButton {{
+                background-color: {bg_color};
+                color: white;
+                border: none;
+                border-radius: 8px;
+                padding: 0 16px;
+                font-size: 13px;
+                font-weight: 700;
+            }}
+            QPushButton:hover {{
+                background-color: {hover_color};
+            }}
+        """
 
     # ---------------------------------------------------------
     # 1. 왼쪽 사이드바
@@ -299,7 +326,6 @@ class MainWindow(QMainWindow):
         menus = [
             ("📹  실시간 모니터링", 0),
             ("📊  통계 및 이력", 1),
-            ("⚙  시스템 설정", 2),
         ]
 
         for text, index in menus:
@@ -470,6 +496,8 @@ class MainWindow(QMainWindow):
         self.video_label = QLabel("카메라 대기 중...\n하단 [감지 시작] 버튼을 눌러 모니터링을 시작하세요.")
         self.video_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.video_label.setMinimumSize(640, 480)
+        self.video_label.setMouseTracking(True)
+        self.video_label.installEventFilter(self)
         self.video_label.setStyleSheet("""
             background-color: #090d16;
             color: #64748b;
@@ -480,8 +508,9 @@ class MainWindow(QMainWindow):
         """)
         video_card_layout.addWidget(self.video_label, 1)
 
+        # 컨트롤 바 (감지 시작 / 경고음 / 실시간 줌 컨트롤 / FPS)
         control_bar = QHBoxLayout()
-        control_bar.setSpacing(10)
+        control_bar.setSpacing(8)
 
         self.btn_toggle_stream = QPushButton("▶  감지 시작")
         self.btn_toggle_stream.setFixedHeight(40)
@@ -495,11 +524,89 @@ class MainWindow(QMainWindow):
         self.btn_sound.setStyleSheet(self._action_btn_style("#334155", "#475569"))
         self.btn_sound.clicked.connect(self._toggle_sound)
 
-        self.fps_label = QLabel("FPS: 0.0  |  Confidence: 0.50")
-        self.fps_label.setStyleSheet("color: #94a3b8; font-size: 13px; border: none; background: transparent;")
+        # 실시간 줌 컨트롤 박스
+        zoom_box = QFrame()
+        zoom_box.setStyleSheet("""
+            QFrame {
+                background-color: #1e293b;
+                border: 1px solid #334155;
+                border-radius: 8px;
+            }
+        """)
+        zoom_layout = QHBoxLayout(zoom_box)
+        zoom_layout.setContentsMargins(8, 4, 8, 4)
+        zoom_layout.setSpacing(6)
+
+        zoom_icon_lbl = QLabel("🔍")
+        zoom_icon_lbl.setStyleSheet("border: none; background: transparent; font-size: 13px;")
+
+        btn_zoom_out = QPushButton("−")
+        btn_zoom_out.setFixedSize(26, 26)
+        btn_zoom_out.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_zoom_out.setToolTip("축소 (휠 아래로)")
+        btn_zoom_out.setStyleSheet("""
+            QPushButton {
+                background-color: #334155; color: white; border: none;
+                border-radius: 4px; font-weight: bold; font-size: 14px;
+            }
+            QPushButton:hover { background-color: #475569; }
+        """)
+        btn_zoom_out.clicked.connect(lambda: self._adjust_zoom(-0.25))
+
+        self.zoom_slider = QSlider(Qt.Orientation.Horizontal)
+        self.zoom_slider.setRange(100, 400)  # 1.00x ~ 4.00x
+        self.zoom_slider.setValue(100)
+        self.zoom_slider.setFixedWidth(95)
+        self.zoom_slider.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.zoom_slider.setStyleSheet("""
+            QSlider::groove:horizontal {
+                height: 5px; background: #0f172a; border-radius: 2px;
+            }
+            QSlider::handle:horizontal {
+                background: #38bdf8; width: 13px; height: 13px;
+                margin: -4px 0; border-radius: 6px;
+            }
+        """)
+        self.zoom_slider.valueChanged.connect(self._on_zoom_slider_changed)
+
+        btn_zoom_in = QPushButton("+")
+        btn_zoom_in.setFixedSize(26, 26)
+        btn_zoom_in.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_zoom_in.setToolTip("확대 (휠 위로)")
+        btn_zoom_in.setStyleSheet("""
+            QPushButton {
+                background-color: #334155; color: white; border: none;
+                border-radius: 4px; font-weight: bold; font-size: 14px;
+            }
+            QPushButton:hover { background-color: #475569; }
+        """)
+        btn_zoom_in.clicked.connect(lambda: self._adjust_zoom(0.25))
+
+        self.btn_zoom_reset = QPushButton("1.0x")
+        self.btn_zoom_reset.setFixedHeight(26)
+        self.btn_zoom_reset.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_zoom_reset.setToolTip("배율 초기화 (1.0x)")
+        self.btn_zoom_reset.setStyleSheet("""
+            QPushButton {
+                background-color: #0f172a; color: #38bdf8; border: 1px solid #334155;
+                border-radius: 4px; padding: 0 7px; font-size: 12px; font-weight: 700;
+            }
+            QPushButton:hover { background-color: #1e293b; }
+        """)
+        self.btn_zoom_reset.clicked.connect(self._reset_zoom)
+
+        zoom_layout.addWidget(zoom_icon_lbl)
+        zoom_layout.addWidget(btn_zoom_out)
+        zoom_layout.addWidget(self.zoom_slider)
+        zoom_layout.addWidget(btn_zoom_in)
+        zoom_layout.addWidget(self.btn_zoom_reset)
+
+        self.fps_label = QLabel("FPS: 0.0 | Conf: 0.50")
+        self.fps_label.setStyleSheet("color: #94a3b8; font-size: 12px; border: none; background: transparent;")
 
         control_bar.addWidget(self.btn_toggle_stream)
         control_bar.addWidget(self.btn_sound)
+        control_bar.addWidget(zoom_box)
         control_bar.addStretch()
         control_bar.addWidget(self.fps_label)
 
@@ -626,6 +733,259 @@ class MainWindow(QMainWindow):
 
         return page
 
+    def _create_kpi_box(self, grid: QGridLayout, col: int, title: str, val: str, color: str) -> QLabel:
+        box = QFrame()
+        box.setStyleSheet("""
+            QFrame {
+                background-color: #0f172a;
+                border: 1px solid #1e293b;
+                border-radius: 10px;
+            }
+        """)
+        vbox = QVBoxLayout(box)
+        vbox.setContentsMargins(12, 10, 12, 10)
+        vbox.setSpacing(4)
+
+        lbl_t = QLabel(title)
+        lbl_t.setStyleSheet("color: #94a3b8; font-size: 12px; border: none; background: transparent;")
+
+        lbl_v = QLabel(val)
+        lbl_v.setStyleSheet(f"color: {color}; font-size: 20px; font-weight: 800; border: none; background: transparent;")
+
+        vbox.addWidget(lbl_t)
+        vbox.addWidget(lbl_v)
+        grid.addWidget(box, 0, col)
+        return lbl_v
+
+    # ---------------------------------------------------------
+    # 실시간 줌(Zoom) 및 화면 드래그 이동(Pan) 로직
+    # ---------------------------------------------------------
+    def _set_zoom(self, new_zoom: float):
+        clamped = max(1.0, min(4.0, round(new_zoom, 2)))
+        self.zoom_factor = clamped
+
+        if self.zoom_factor <= 1.0:
+            self.pan_offset_x = 0.0
+            self.pan_offset_y = 0.0
+            self.video_label.setCursor(Qt.CursorShape.ArrowCursor)
+        else:
+            self.video_label.setCursor(Qt.CursorShape.OpenHandCursor)
+
+        self.zoom_slider.blockSignals(True)
+        self.zoom_slider.setValue(int(self.zoom_factor * 100))
+        self.zoom_slider.blockSignals(False)
+        self.btn_zoom_reset.setText(f"{self.zoom_factor:.1f}x")
+
+        if self.latest_qimage is not None:
+            self._render_video_frame(self.latest_qimage)
+
+    def _adjust_zoom(self, delta: float):
+        self._set_zoom(self.zoom_factor + delta)
+
+    def _on_zoom_slider_changed(self, value: int):
+        self._set_zoom(value / 100.0)
+
+    def _reset_zoom(self):
+        self._set_zoom(1.0)
+
+    def eventFilter(self, obj, event):
+        if obj is self.video_label and self.latest_qimage is not None:
+            if event.type() == QEvent.Type.Wheel:
+                delta = 0.25 if event.angleDelta().y() > 0 else -0.25
+                self._adjust_zoom(delta)
+                return True
+
+            elif event.type() == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+                if self.zoom_factor > 1.0:
+                    self.is_panning = True
+                    self.last_mouse_pos = event.position()
+                    self.video_label.setCursor(Qt.CursorShape.ClosedHandCursor)
+                    return True
+
+            elif event.type() == QEvent.Type.MouseMove and self.is_panning:
+                if self.last_mouse_pos is not None and self.zoom_factor > 1.0:
+                    diff = event.position() - self.last_mouse_pos
+                    self.last_mouse_pos = event.position()
+
+                    lbl_w = max(1, self.video_label.width())
+                    lbl_h = max(1, self.video_label.height())
+
+                    # 드래그한 방향 반대로 크롭 창 이동
+                    self.pan_offset_x -= (diff.x() / lbl_w) / self.zoom_factor
+                    self.pan_offset_y -= (diff.y() / lbl_h) / self.zoom_factor
+
+                    max_offset = 0.5 * (1.0 - 1.0 / self.zoom_factor)
+                    self.pan_offset_x = max(-max_offset, min(max_offset, self.pan_offset_x))
+                    self.pan_offset_y = max(-max_offset, min(max_offset, self.pan_offset_y))
+
+                    self._render_video_frame(self.latest_qimage)
+                    return True
+
+            elif event.type() == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
+                if self.is_panning:
+                    self.is_panning = False
+                    self.last_mouse_pos = None
+                    self.video_label.setCursor(
+                        Qt.CursorShape.OpenHandCursor if self.zoom_factor > 1.0 else Qt.CursorShape.ArrowCursor
+                    )
+                    return True
+
+        return super().eventFilter(obj, event)
+
+    def _render_video_frame(self, q_img: QImage):
+        img_w = q_img.width()
+        img_h = q_img.height()
+
+        if self.zoom_factor > 1.0:
+            crop_w = max(1, int(img_w / self.zoom_factor))
+            crop_h = max(1, int(img_h / self.zoom_factor))
+
+            max_offset = 0.5 * (1.0 - 1.0 / self.zoom_factor)
+            self.pan_offset_x = max(-max_offset, min(max_offset, self.pan_offset_x))
+            self.pan_offset_y = max(-max_offset, min(max_offset, self.pan_offset_y))
+
+            center_x = int(img_w * (0.5 + self.pan_offset_x))
+            center_y = int(img_h * (0.5 + self.pan_offset_y))
+
+            x1 = max(0, min(img_w - crop_w, center_x - crop_w // 2))
+            y1 = max(0, min(img_h - crop_h, center_y - crop_h // 2))
+
+            display_img = q_img.copy(x1, y1, crop_w, crop_h)
+        else:
+            display_img = q_img
+
+        pixmap = QPixmap.fromImage(display_img).scaled(
+            self.video_label.size(),
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation
+        )
+        self.video_label.setPixmap(pixmap)
+
+    # ---------------------------------------------------------
+    # 스트림 시작 / 중지 및 프레임 콜백
+    # ---------------------------------------------------------
+    def _toggle_stream(self):
+        if not self.is_monitoring:
+            self.detection_thread = DetectionThread(cam_id=0, model_path=self.model_path)
+            self.detection_thread.frame_ready.connect(self._on_frame_ready)
+            self.detection_thread.detection_ready.connect(self.update_detection_data)
+            self.detection_thread.error_occurred.connect(self._on_detection_error)
+            self.detection_thread.start()
+
+            self.is_monitoring = True
+            self.btn_toggle_stream.setText("⏹  감지 중지")
+            self.btn_toggle_stream.setStyleSheet(self._action_btn_style("#dc2626", "#b91c1c"))
+            self.video_label.setText("카메라 및 AI 모델 초기화 중...")
+        else:
+            if self.detection_thread:
+                self.detection_thread.stop()
+                self.detection_thread = None
+
+            self.is_monitoring = False
+            self.latest_qimage = None
+            self.btn_toggle_stream.setText("▶  감지 시작")
+            self.btn_toggle_stream.setStyleSheet(self._action_btn_style("#2563eb", "#1d4ed8"))
+            self.video_label.clear()
+            self.video_label.setText("카메라가 중지되었습니다.\n[감지 시작] 버튼을 눌러 다시 시작하세요.")
+            self.fps_label.setText("FPS: 0.0 | Conf: 0.50")
+
+    def _on_frame_ready(self, q_img: QImage, fps: float):
+        self.latest_qimage = q_img
+        self._render_video_frame(q_img)
+        self.fps_label.setText(f"FPS: {fps:.1f} | Conf: 0.50")
+
+    def _on_detection_error(self, msg: str):
+        self.is_monitoring = False
+        self.latest_qimage = None
+        self.btn_toggle_stream.setText("▶  감지 시작")
+        self.btn_toggle_stream.setStyleSheet(self._action_btn_style("#2563eb", "#1d4ed8"))
+        self.video_label.clear()
+        self.video_label.setText(f"오류 발생: {msg}")
+        QMessageBox.warning(self, "모니터링 오류", msg)
+
+    def _toggle_sound(self):
+        self.sound_enabled = not self.sound_enabled
+        if self.sound_enabled:
+            self.btn_sound.setText("🔔 경고음 ON")
+            self.btn_sound.setStyleSheet(self._action_btn_style("#334155", "#475569"))
+        else:
+            self.btn_sound.setText("🔕 경고음 OFF")
+            self.btn_sound.setStyleSheet(self._action_btn_style("#1e293b", "#334155"))
+
+    def _update_clock(self):
+        now_str = QDateTime.currentDateTime().toString("yyyy-MM-dd  HH:mm:ss")
+        self.clock_label.setText(f"🕒 {now_str}")
+
+    # ---------------------------------------------------------
+    # 실시간 탐지 결과 반영, 경고 상태 전환 및 이력 기록
+    # ---------------------------------------------------------
+    def update_detection_data(self, wearing: int, not_wearing: int, raw_frame=None, violator_boxes=None):
+        total = wearing + not_wearing
+        self.total_val_lbl.setText(f"{total}명")
+        self.wearing_val_lbl.setText(f"{wearing}명")
+        self.not_wearing_val_lbl.setText(f"{not_wearing}명")
+
+        rate = (wearing / total * 100.0) if total > 0 else 100.0
+        self.rate_percent_lbl.setText(f"{rate:.1f}%")
+        self.rate_bar.setValue(int(round(rate)))
+
+        has_violation = not_wearing > 0
+
+        if has_violation != self.is_alert_active:
+            self.is_alert_active = has_violation
+            if has_violation:
+                self.warning_box.setStyleSheet("""
+                    QFrame#warningBox {
+                        background-color: #7f1d1d;
+                        border: 1px solid #ef4444;
+                        border-radius: 14px;
+                    }
+                """)
+                self.warning_title.setText("🚨 안전모 미착용자 감지!")
+                self.warning_message.setStyleSheet("color: #fecaca; font-size: 13px; border: none; background: transparent;")
+                self.rate_bar.setStyleSheet("""
+                    QProgressBar { background-color: #1e293b; border-radius: 5px; border: none; }
+                    QProgressBar::chunk { background-color: #ef4444; border-radius: 5px; }
+                """)
+            else:
+                self.warning_box.setStyleSheet("""
+                    QFrame#warningBox {
+                        background-color: #064e3b;
+                        border: 1px solid #10b981;
+                        border-radius: 14px;
+                    }
+                """)
+                self.warning_title.setText("✅ 전원 안전모 착용 양호")
+                self.warning_message.setText("감지된 모든 작업자가 안전모를 정상 착용 중입니다.")
+                self.warning_message.setStyleSheet("color: #d1fae5; font-size: 13px; border: none; background: transparent;")
+                self.rate_bar.setStyleSheet("""
+                    QProgressBar { background-color: #1e293b; border-radius: 5px; border: none; }
+                    QProgressBar::chunk { background-color: #10b981; border-radius: 5px; }
+                """)
+
+        if has_violation:
+            self.warning_message.setText(f"현재 미착용 작업자 {not_wearing}명이 감지되었습니다. 즉시 착용을 지시하세요.")
+            now_ts = time.time()
+            if now_ts - self.last_warning_log_time >= self.log_cooldown_sec:
+                self.last_warning_log_time = now_ts
+                if self.sound_enabled:
+                    QApplication.beep()
+
+                dt_now = QDateTime.currentDateTime()
+                display_time = dt_now.toString("yyyy-MM-dd HH:mm:ss")
+                file_time = dt_now.toString("yyyyMMdd_HHmmss")
+
+                # 1) 실시간 알림 로그 추가
+                item = QListWidgetItem(f"[{dt_now.toString('HH:mm:ss')}] 🚨 안전모 미착용 {not_wearing}명 감지 ({self.current_location_name})")
+                item.setForeground(QColor("#fca5a5"))
+                self.log_list.insertItem(0, item)
+                if self.log_list.count() > 100:
+                    self.log_list.takeItem(self.log_list.count() - 1)
+
+                # 2) 미착용자 자동 확대 촬영 및 통계 테이블 기록
+                saved_path = self._capture_zoomed_violators(raw_frame, violator_boxes or [], file_time)
+                self._record_violation_history(display_time, not_wearing, saved_path)
+
     # ---------------------------------------------------------
     # 3. 통계 및 위반 이력 페이지 (index 1)
     # ---------------------------------------------------------
@@ -680,7 +1040,7 @@ class MainWindow(QMainWindow):
         header.addWidget(btn_clear)
         layout.addLayout(header)
 
-        # [상단 통계 KPI 카드 2개 (누적 미착용 인원 제외됨)]
+        # [상단 통계 KPI 카드 2개]
         kpi_layout = QHBoxLayout()
         kpi_layout.setSpacing(16)
 
@@ -825,361 +1185,139 @@ class MainWindow(QMainWindow):
             bw = max(1, x2 - x1)
             bh = max(1, y2 - y1)
 
-            # 인물 얼굴과 상반신이 함께 잘 잡히도록 바운딩 박스 기준 여유 여백 부여 (Zoom-in 프레이밍)
-            pad_x = int(bw * 0.35)
-            pad_top = int(bh * 0.35)
-            pad_bottom = int(bh * 0.55)
+            # 상반신/주변 맥락이 보이도록 여유 여백 추가
+            pad_x = int(bw * 0.45)
+            pad_y_top = int(bh * 0.35)
+            pad_y_bottom = int(bh * 0.90)
 
             cx1 = max(0, x1 - pad_x)
-            cy1 = max(0, y1 - pad_top)
+            cy1 = max(0, y1 - pad_y_top)
             cx2 = min(w_img, x2 + pad_x)
-            cy2 = min(h_img, y2 + pad_bottom)
+            cy2 = min(h_img, y2 + pad_y_bottom)
 
             cropped = raw_frame[cy1:cy2, cx1:cx2].copy()
             if cropped.size == 0:
                 continue
 
-            # 작은 영역일 경우 선명하게 확대(Upscale)
-            ch, cw = cropped.shape[:2]
-            if cw < 480:
-                scale = 480.0 / cw
-                cropped = cv2.resize(
-                    cropped, (int(cw * scale), int(ch * scale)), interpolation=cv2.INTER_CUBIC
-                )
+            # 크롭된 영역 내 바운딩 박스 표시
+            rx1, ry1 = x1 - cx1, y1 - cy1
+            rx2, ry2 = x2 - cx1, y2 - cy1
+            cv2.rectangle(cropped, (rx1, ry1), (rx2, ry2), (0, 0, 255), 2)
 
-            # 사진 하단에 촬영 시각 워터마크 바 추가
-            ch, cw = cropped.shape[:2]
-            cv2.rectangle(cropped, (0, ch - 32), (cw, ch), (20, 20, 30), -1)
-            cv2.putText(
-                cropped, f"VIOLATION CAPTURE | {timestamp_str}", (10, ch - 10),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.55, (100, 130, 255), 2
-            )
-
-            file_tag = QDateTime.currentDateTime().toString("yyyyMMdd_HHmmss")
-            filename = f"violation_{file_tag}_{idx}.jpg"
-            save_path = os.path.join(self.capture_dir, filename)
-
-            cv2.imwrite(save_path, cropped)
-            saved_paths.append(save_path)
+            filename = f"violation_{timestamp_str}_{idx}.jpg"
+            filepath = os.path.join(self.capture_dir, filename)
+            cv2.imwrite(filepath, cropped)
+            saved_paths.append(filepath)
 
         return saved_paths[0] if saved_paths else ""
 
-    def _show_capture_preview(self, image_path: str, info_text: str = ""):
-        if image_path and os.path.exists(image_path):
-            pixmap = QPixmap(image_path)
-            scaled = pixmap.scaled(
+    def _record_violation_history(self, display_time: str, not_wearing_count: int, image_path: str):
+        self.total_violation_events += 1
+        seq = self.total_violation_events
+        status_text = f"미착용 {not_wearing_count}명 경고"
+        file_name = os.path.basename(image_path) if image_path else "캡처 없음"
+
+        record = {
+            "seq": seq,
+            "time": display_time,
+            "location": self.current_location_name,
+            "status": status_text,
+            "file_name": file_name,
+            "file_path": image_path,
+        }
+        self.violation_records.insert(0, record)
+
+        # KPI 배너 갱신
+        self.stat_events_lbl.setText(f"{self.total_violation_events}건")
+        self.stat_last_time_lbl.setText(display_time.split(" ")[-1])
+        self.table_count_lbl.setText(f"총 {len(self.violation_records)}건의 위반 기록")
+
+        # 테이블 최상단 행 삽입
+        self.history_table.insertRow(0)
+        items = [
+            QTableWidgetItem(str(seq)),
+            QTableWidgetItem(display_time),
+            QTableWidgetItem(self.current_location_name),
+            QTableWidgetItem(status_text),
+            QTableWidgetItem(file_name),
+        ]
+        items[0].setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        items[3].setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        items[3].setForeground(QColor("#f87171"))
+
+        for col, item in enumerate(items):
+            self.history_table.setItem(0, col, item)
+
+        # 최신 캡처 이미지 미리보기 자동 반영
+        if image_path and os.path.isfile(image_path):
+            self._show_capture_preview(image_path, display_time)
+
+    def _show_capture_preview(self, image_path: str, display_time: str = ""):
+        pix = QPixmap(image_path)
+        if not pix.isNull():
+            scaled = pix.scaled(
                 self.capture_preview_lbl.size(),
                 Qt.AspectRatioMode.KeepAspectRatio,
                 Qt.TransformationMode.SmoothTransformation
             )
             self.capture_preview_lbl.setPixmap(scaled)
-            self.capture_info_lbl.setText(info_text or f"파일명: {os.path.basename(image_path)}")
+            self.capture_info_lbl.setText(f"파일: {os.path.basename(image_path)}  |  촬영 시각: {display_time}")
 
     def _on_history_row_clicked(self, row: int, _col: int):
         if 0 <= row < len(self.violation_records):
             rec = self.violation_records[row]
-            self._show_capture_preview(
-                rec["image_path"],
-                f"발생 일시: {rec['timestamp']}  |  파일: {os.path.basename(rec['image_path'])}"
-            )
-
-    def _record_violation_event(self, wearing: int, not_wearing: int, raw_frame=None, violator_boxes=None):
-        """위반 발생 시 확대 사진 촬영 + 통계 수치 + 위반 이력 테이블 동시 갱신"""
-        self.total_violation_events += 1
-
-        now_dt = QDateTime.currentDateTime()
-        full_time = now_dt.toString("yyyy-MM-dd  HH:mm:ss")
-        short_time = now_dt.toString("HH:mm:ss")
-
-        # 미착용자 확대 캡처 실행
-        saved_image_path = self._capture_zoomed_violators(raw_frame, violator_boxes or [], full_time)
-        filename_display = os.path.basename(saved_image_path) if saved_image_path else "저장 실패"
-
-        record = {
-            "no": self.total_violation_events,
-            "timestamp": full_time,
-            "location": self.current_location_name,
-            "status": f"안전모 미착용 ({not_wearing}명)",
-            "image_path": saved_image_path,
-            "filename": filename_display
-        }
-        self.violation_records.insert(0, record)
-
-        # 통계 카드 업데이트
-        self.stat_events_lbl.setText(f"{self.total_violation_events}건")
-        self.stat_last_time_lbl.setText(short_time)
-        self.table_count_lbl.setText(f"총 {self.total_violation_events}건의 위반 기록")
-
-        # 미리보기 패널에 방금 찍힌 확대 사진 반영
-        if saved_image_path:
-            self._show_capture_preview(
-                saved_image_path,
-                f"최근 촬영: {full_time}  |  파일: {filename_display}"
-            )
-
-        # 테이블 최상단에 행 추가
-        self.history_table.insertRow(0)
-        items = [
-            (str(record["no"]), "#94a3b8"),
-            (record["timestamp"], "#f8fafc"),
-            (record["location"], "#cbd5e1"),
-            (record["status"], "#f87171"),
-            (record["filename"], "#38bdf8")
-        ]
-        for col, (text, color_hex) in enumerate(items):
-            cell = QTableWidgetItem(text)
-            cell.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            cell.setForeground(QColor(color_hex))
-            self.history_table.setItem(0, col, cell)
+            path = rec.get("file_path", "")
+            if path and os.path.isfile(path):
+                self._show_capture_preview(path, rec.get("time", ""))
+            else:
+                self.capture_preview_lbl.clear()
+                self.capture_preview_lbl.setText("저장된 캡처 이미지를 찾을 수 없습니다.")
+                self.capture_info_lbl.setText("파일 없음")
 
     def _open_capture_folder(self):
-        os.makedirs(self.capture_dir, exist_ok=True)
         QDesktopServices.openUrl(QUrl.fromLocalFile(self.capture_dir))
+
+    def _export_history_csv(self):
+        if not self.violation_records:
+            QMessageBox.information(self, "CSV 내보내기", "내보낼 위반 이력이 없습니다.")
+            return
+
+        default_name = f"safety_violations_{QDateTime.currentDateTime().toString('yyyyMMdd_HHmmss')}.csv"
+        save_path, _ = QFileDialog.getSaveFileName(
+            self, "위반 이력 CSV 저장", default_name, "CSV Files (*.csv)"
+        )
+        if not save_path:
+            return
+
+        try:
+            with open(save_path, mode="w", newline="", encoding="utf-8-sig") as f:
+                writer = csv.writer(f)
+                writer.writerow(["순번", "위반 발생 일시", "감지 위치", "경고 상태", "확대 캡처 파일"])
+                for rec in reversed(self.violation_records):
+                    writer.writerow([
+                        rec["seq"], rec["time"], rec["location"], rec["status"], rec["file_name"]
+                    ])
+            QMessageBox.information(self, "CSV 내보내기 완료", f"파일이 저장되었습니다:\n{save_path}")
+        except Exception as e:
+            QMessageBox.critical(self, "저장 오류", f"CSV 저장 중 오류가 발생했습니다:\n{e}")
 
     def _clear_history(self):
         self.violation_records.clear()
         self.total_violation_events = 0
-
+        self.history_table.setRowCount(0)
         self.stat_events_lbl.setText("0건")
         self.stat_last_time_lbl.setText("-")
         self.table_count_lbl.setText("총 0건의 위반 기록")
-        self.history_table.setRowCount(0)
         self.capture_preview_lbl.clear()
         self.capture_preview_lbl.setText("미착용자 감지 시\n인물 확대 사진이 여기에 표시됩니다.")
         self.capture_info_lbl.setText("저장 위치: ./captures/")
 
-    def _export_history_csv(self):
-        if not self.violation_records:
-            QMessageBox.information(self, "알림", "내보낼 위반 이력 데이터가 없습니다.")
-            return
-
-        default_name = f"safety_violations_{QDateTime.currentDateTime().toString('yyyyMMdd_HHmmss')}.csv"
-        file_path, _ = QFileDialog.getSaveFileName(self, "위반 이력 CSV 저장", default_name, "CSV Files (*.csv)")
-        if not file_path:
-            return
-
-        try:
-            with open(file_path, mode="w", newline="", encoding="utf-8-sig") as f:
-                writer = csv.writer(f)
-                writer.writerow(["순번", "위반 발생 일시", "감지 위치", "경고 상태", "확대 캡처 파일"])
-                for r in self.violation_records:
-                    writer.writerow([r["no"], r["timestamp"], r["location"], r["status"], r["filename"]])
-            QMessageBox.information(self, "저장 완료", "위반 이력이 CSV 파일로 저장되었습니다.")
-        except Exception as e:
-            QMessageBox.warning(self, "저장 실패", f"파일 저장 중 오류가 발생했습니다:\n{e}")
-
     # ---------------------------------------------------------
-    # 전체 화면 경고 테마 전환 (우측 메인 캔버스 빨간색 전환)
+    # 윈도우 종료 시 백그라운드 스레드 정리
     # ---------------------------------------------------------
-    def _set_alert_theme(self, is_alert: bool):
-        if self.is_alert_active == is_alert:
-            return
-        self.is_alert_active = is_alert
-
-        if is_alert:
-            self.monitoring_page.setStyleSheet("""
-                QFrame#monitoringPage {
-                    background-color: #dc2626;
-                    border: none;
-                }
-            """)
-            self.subtitle_lbl.setStyleSheet("font-size: 13px; color: #fee2e2; background: transparent;")
-            self.warning_box.setStyleSheet("""
-                QFrame#warningBox {
-                    background-color: #7f1d1d;
-                    border: 2px solid #fecaca;
-                    border-radius: 14px;
-                }
-            """)
-        else:
-            self.monitoring_page.setStyleSheet("""
-                QFrame#monitoringPage {
-                    background-color: #0b1120;
-                    border: none;
-                }
-            """)
-            self.subtitle_lbl.setStyleSheet("font-size: 13px; color: #94a3b8; background: transparent;")
-            self.warning_box.setStyleSheet("""
-                QFrame#warningBox {
-                    background-color: #059669;
-                    border: 1px solid #34d399;
-                    border-radius: 14px;
-                }
-            """)
-
-    # ---------------------------------------------------------
-    # UI 보조 위젯 생성 함수
-    # ---------------------------------------------------------
-    def _create_kpi_box(self, grid: QGridLayout, col: int, title: str, initial_val: str, color: str) -> QLabel:
-        card = QFrame()
-        card.setStyleSheet("""
-            QFrame {
-                background-color: #1e293b;
-                border: 1px solid #334155;
-                border-radius: 10px;
-            }
-        """)
-        box = QVBoxLayout(card)
-        box.setContentsMargins(10, 12, 10, 12)
-        box.setSpacing(4)
-        box.setAlignment(Qt.AlignmentFlag.AlignCenter)
-
-        lbl_title = QLabel(title)
-        lbl_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lbl_title.setStyleSheet("color: #94a3b8; font-size: 12px; border: none; background: transparent;")
-
-        lbl_val = QLabel(initial_val)
-        lbl_val.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lbl_val.setStyleSheet(f"color: {color}; font-size: 20px; font-weight: 800; border: none; background: transparent;")
-
-        box.addWidget(lbl_title)
-        box.addWidget(lbl_val)
-        grid.addWidget(card, 0, col)
-        return lbl_val
-
-    def _create_placeholder_page(self, text: str) -> QWidget:
-        page = QWidget()
-        page.setStyleSheet("background-color: #0b1120;")
-        layout = QVBoxLayout(page)
-        lbl = QLabel(text)
-        lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lbl.setStyleSheet("color: #64748b; font-size: 20px; font-weight: bold;")
-        layout.addWidget(lbl)
-        return page
-
-    def _action_btn_style(self, bg: str, hover: str) -> str:
-        return f"""
-            QPushButton {{
-                background-color: {bg};
-                color: white;
-                border: none;
-                border-radius: 8px;
-                padding: 0 16px;
-                font-size: 14px;
-                font-weight: 600;
-            }}
-            QPushButton:hover {{
-                background-color: {hover};
-            }}
-        """
-
-    # ---------------------------------------------------------
-    # 카메라 & AI 추론 제어
-    # ---------------------------------------------------------
-    def _update_clock(self):
-        now = QDateTime.currentDateTime().toString("yyyy-MM-dd  HH:mm:ss")
-        self.clock_label.setText(f"🕒 {now}")
-
-    def _toggle_stream(self):
-        if not self.is_monitoring:
-            self._start_detection()
-        else:
-            self._stop_detection()
-
-    def _start_detection(self):
-        self.is_monitoring = True
-        self.btn_toggle_stream.setText("⏹  감지 중지")
-        self.btn_toggle_stream.setStyleSheet(self._action_btn_style("#dc2626", "#b91c1c"))
-        self.video_label.setText("● YOLO 모델 및 웹캠 로딩 중...\n(최초 실행 시 모델 다운로드로 5~10초 정도 걸릴 수 있습니다)")
-        self._add_log("시스템: 카메라 및 YOLO 모델 연결을 시작합니다.", "#38bdf8")
-
-        self.detection_thread = DetectionThread(cam_id=0, model_path=self.model_path)
-        self.detection_thread.frame_ready.connect(self.update_video_frame)
-        self.detection_thread.detection_ready.connect(self.update_detection_data)
-        self.detection_thread.error_occurred.connect(self._on_detection_error)
-        self.detection_thread.start()
-
-    def _stop_detection(self):
-        self.is_monitoring = False
-        if self.detection_thread is not None:
-            self.detection_thread.stop()
-            self.detection_thread = None
-
-        self._set_alert_theme(False)
-        self.btn_toggle_stream.setText("▶  감지 시작")
-        self.btn_toggle_stream.setStyleSheet(self._action_btn_style("#2563eb", "#1d4ed8"))
-        self.video_label.clear()
-        self.video_label.setText("모니터링이 중지되었습니다.\n[감지 시작] 버튼을 누르면 다시 연결됩니다.")
-        self.fps_label.setText("FPS: 0.0  |  Confidence: 0.50")
-        self._add_log("시스템: 모니터링을 중지했습니다.", "#94a3b8")
-
-    def _on_detection_error(self, error_msg: str):
-        self._add_log(f"오류: {error_msg}", "#f87171")
-        self._stop_detection()
-        self.video_label.setText(f"⚠ {error_msg}")
-
-    def _toggle_sound(self):
-        self.sound_enabled = not self.sound_enabled
-        if self.sound_enabled:
-            self.btn_sound.setText("🔔 경고음 ON")
-            self.btn_sound.setStyleSheet(self._action_btn_style("#334155", "#475569"))
-        else:
-            self.btn_sound.setText("🔕 경고음 OFF")
-            self.btn_sound.setStyleSheet(self._action_btn_style("#1e293b", "#334155"))
-
-    def _add_log(self, message: str, color_hex: str = "#e2e8f0"):
-        time_str = QDateTime.currentDateTime().toString("HH:mm:ss")
-        item = QListWidgetItem(f"[{time_str}] {message}")
-        item.setForeground(QColor(color_hex))
-        self.log_list.insertItem(0, item)
-        if self.log_list.count() > 50:
-            self.log_list.takeItem(50)
-
-    def update_video_frame(self, q_image: QImage, fps: float = 0.0):
-        if not self.is_monitoring:
-            return
-        pixmap = QPixmap.fromImage(q_image)
-        scaled = pixmap.scaled(
-            self.video_label.size(),
-            Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.SmoothTransformation
-        )
-        self.video_label.setPixmap(scaled)
-        self.fps_label.setText(f"FPS: {fps:.1f}  |  Confidence: 0.50")
-
-    def update_detection_data(self, wearing: int, not_wearing: int, raw_frame=None, violator_boxes=None):
-        total = wearing + not_wearing
-        rate = (wearing / total * 100.0) if total > 0 else 100.0
-
-        self.total_val_lbl.setText(f"{total}명")
-        self.wearing_val_lbl.setText(f"{wearing}명")
-        self.not_wearing_val_lbl.setText(f"{not_wearing}명")
-        self.rate_percent_lbl.setText(f"{rate:.1f}%")
-        self.rate_bar.setValue(int(rate))
-
-        if not_wearing > 0:
-            self._set_alert_theme(True)
-            self.warning_title.setText(f"⚠ 안전장비 미착용 ({not_wearing}명)")
-            self.warning_message.setText("미착용 작업자가 감지되었습니다. 안전 조치가 필요합니다.")
-            self.warning_message.setStyleSheet("color: #fee2e2; font-size: 13px; border: none; background: transparent;")
-
-            now = time.time()
-            if (now - self.last_warning_log_time) >= self.log_cooldown_sec:
-                self.last_warning_log_time = now
-                self._add_log(f"경고: 안전모 미착용 작업자 {not_wearing}명 감지! (확대 캡처 저장)", "#f87171")
-                self._record_violation_event(
-                    wearing=wearing,
-                    not_wearing=not_wearing,
-                    raw_frame=raw_frame,
-                    violator_boxes=violator_boxes
-                )
-                if self.sound_enabled:
-                    QApplication.beep()
-        else:
-            self._set_alert_theme(False)
-            self.warning_title.setText("✅ 전원 안전모 착용 양호")
-            self.warning_message.setText("감지된 모든 작업자가 안전모를 정상 착용 중입니다.")
-            self.warning_message.setStyleSheet("color: #d1fae5; font-size: 13px; border: none; background: transparent;")
-
     def closeEvent(self, event):
-        self._stop_detection()
-        if self.location_thread is not None and self.location_thread.isRunning():
-            self.location_thread.wait(500)
+        if self.detection_thread and self.detection_thread.isRunning():
+            self.detection_thread.stop()
+        if self.location_thread and self.location_thread.isRunning():
+            self.location_thread.wait(1000)
         event.accept()
-
-
-if __name__ == "__main__":
-    app = QApplication(sys.argv)
-    window = MainWindow()
-    window.show()
-    sys.exit(app.exec())
