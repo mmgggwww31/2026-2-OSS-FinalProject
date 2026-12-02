@@ -1,2 +1,7 @@
 PySide6
 opencv-python
+numpy<2.0.0
+msvc-runtime
+torch==2.3.1
+torchvision==0.18.1
+ultralytics
