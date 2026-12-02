@@ -76,6 +76,7 @@ required_files = [
     "models/helmet_v2-3.pt",
     "models/helmet_v3i.pt",
     "models/helmet_yolo26_pt.pt",
+    "models/helmet_safety.pt",
 ]
 
 for filename in required_files:

@@ -5,7 +5,6 @@ import json
 import csv
 import urllib.request
 import cv2
-from ultralytics import YOLO
 from stream.stream import RealtimeStreamer
 
 from PySide6.QtWidgets import (
@@ -53,31 +52,39 @@ class LocationThread(QThread):
 
 
 # =========================================================
-# 백그라운드 카메라 + YOLO 추론 스레드
+# 백그라운드 카메라 + 듀얼 YOLO 추론 스레드
 # =========================================================
 class DetectionThread(QThread):
     frame_ready = Signal(QImage, float)                 # (화면 프레임, FPS)
     detection_ready = Signal(int, int, object, list)    # (착용 인원, 미착용 인원, 원본 프레임, 미착용자 좌표 목록)
     error_occurred = Signal(str)
 
-    def __init__(self, cam_id: int = 0, model_path: str = "yolov8n.pt"):
+    def __init__(
+        self,
+        cam_id: int = 0,
+        model_a_path: str = os.path.join("models", "helmet_safety.pt"),
+        model_b_path: str = os.path.join("models", "helmet_yolo26_pt.pt"),
+    ):
         super().__init__()
         self.cam_id = cam_id
-        self.model_path = model_path
+        self.model_a_path = model_a_path
+        self.model_b_path = model_b_path
         self.running = False
         self.streamer = None
 
     def run(self):
+        self.streamer = RealtimeStreamer(
+            cam_id=self.cam_id,
+            model_a_path=self.model_a_path,
+            model_b_path=self.model_b_path,
+        )
+
         try:
-            model = YOLO(self.model_path)
+            self.streamer.load_model()
         except Exception as e:
             self.error_occurred.emit(f"YOLO 모델 로드 실패: {e}")
             return
 
-        class_names = [name.lower() for name in model.names.values()]
-        is_helmet_model = any("helmet" in name or "hardhat" in name for name in class_names)
-
-        self.streamer = RealtimeStreamer(cam_id=self.cam_id)
         if not self.streamer.start():
             self.error_occurred.emit(f"카메라({self.cam_id}번)를 열 수 없습니다. 연결 상태를 확인하세요.")
             return
@@ -91,36 +98,9 @@ class DetectionThread(QThread):
                 self.error_occurred.emit("카메라로부터 영상을 받아오지 못했습니다.")
                 break
 
-            results = model(frame, conf=0.5, verbose=False)
-
-            wearing = 0
-            not_wearing = 0
-            violator_boxes = []
-
-            if is_helmet_model:
-                annotated_frame = results[0].plot()
-                for box in results[0].boxes:
-                    cls_id = int(box.cls[0])
-                    name = model.names[cls_id].lower()
-                    x1, y1, x2, y2 = map(int, box.xyxy[0])
-                    if "no" in name or "without" in name or name == "head":
-                        not_wearing += 1
-                        violator_boxes.append((x1, y1, x2, y2))
-                    elif "helmet" in name or "hardhat" in name:
-                        wearing += 1
-            else:
-                annotated_frame = frame.copy()
-                for box in results[0].boxes:
-                    cls_id = int(box.cls[0])
-                    if model.names[cls_id] == "person":
-                        not_wearing += 1
-                        x1, y1, x2, y2 = map(int, box.xyxy[0])
-                        violator_boxes.append((x1, y1, x2, y2))
-                        cv2.rectangle(annotated_frame, (x1, y1), (x2, y2), (0, 0, 255), 2)
-                        cv2.putText(
-                            annotated_frame, "Person (No Helmet Test)", (x1, max(y1 - 10, 20)),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2
-                        )
+            annotated_frame, wearing, not_wearing, violator_boxes = self.streamer.detect(
+                frame, conf_a=0.35, conf_b=0.40
+            )
 
             curr_time = time.time()
             fps = 1.0 / (curr_time - prev_time) if (curr_time - prev_time) > 0 else 0.0
@@ -161,7 +141,8 @@ class MainWindow(QMainWindow):
         self.is_alert_active = None
         self.detection_thread = None
         self.location_thread = None
-        self.model_path = os.path.join("models", "helmet_yolo26_pt.pt")
+        self.model_a_path = os.path.join("models", "helmet_safety.pt")
+        self.model_b_path = os.path.join("models", "helmet_yolo26_pt.pt")
         self.current_location_name = "위치 조회 중..."
 
         # 실시간 줌 & 화면 이동(Pan) 상태 변수
@@ -245,7 +226,7 @@ class MainWindow(QMainWindow):
         sidebar = self._create_sidebar()
         main_layout.addWidget(sidebar)
 
-        # 3. 오른쪽 메인 콘텐츠 페이지 등록 (설정 탭 제거됨)
+        # 3. 오른쪽 메인 콘텐츠 페이지 등록
         self.monitoring_page = self._create_monitoring_page()
         self.history_page = self._create_history_page()
 
@@ -601,7 +582,7 @@ class MainWindow(QMainWindow):
         zoom_layout.addWidget(btn_zoom_in)
         zoom_layout.addWidget(self.btn_zoom_reset)
 
-        self.fps_label = QLabel("FPS: 0.0 | Conf: 0.50")
+        self.fps_label = QLabel("FPS: 0.0 | Conf: 0.35 / 0.40")
         self.fps_label.setStyleSheet("color: #94a3b8; font-size: 12px; border: none; background: transparent;")
 
         control_bar.addWidget(self.btn_toggle_stream)
@@ -866,7 +847,11 @@ class MainWindow(QMainWindow):
     # ---------------------------------------------------------
     def _toggle_stream(self):
         if not self.is_monitoring:
-            self.detection_thread = DetectionThread(cam_id=0, model_path=self.model_path)
+            self.detection_thread = DetectionThread(
+                cam_id=0,
+                model_a_path=self.model_a_path,
+                model_b_path=self.model_b_path,
+            )
             self.detection_thread.frame_ready.connect(self._on_frame_ready)
             self.detection_thread.detection_ready.connect(self.update_detection_data)
             self.detection_thread.error_occurred.connect(self._on_detection_error)
@@ -875,7 +860,7 @@ class MainWindow(QMainWindow):
             self.is_monitoring = True
             self.btn_toggle_stream.setText("⏹  감지 중지")
             self.btn_toggle_stream.setStyleSheet(self._action_btn_style("#dc2626", "#b91c1c"))
-            self.video_label.setText("카메라 및 AI 모델 초기화 중...")
+            self.video_label.setText("카메라 및 듀얼 AI 모델 초기화 중...")
         else:
             if self.detection_thread:
                 self.detection_thread.stop()
@@ -887,12 +872,12 @@ class MainWindow(QMainWindow):
             self.btn_toggle_stream.setStyleSheet(self._action_btn_style("#2563eb", "#1d4ed8"))
             self.video_label.clear()
             self.video_label.setText("카메라가 중지되었습니다.\n[감지 시작] 버튼을 눌러 다시 시작하세요.")
-            self.fps_label.setText("FPS: 0.0 | Conf: 0.50")
+            self.fps_label.setText("FPS: 0.0 | Conf: 0.35 / 0.40")
 
     def _on_frame_ready(self, q_img: QImage, fps: float):
         self.latest_qimage = q_img
         self._render_video_frame(q_img)
-        self.fps_label.setText(f"FPS: {fps:.1f} | Conf: 0.50")
+        self.fps_label.setText(f"FPS: {fps:.1f} | Conf: 0.35 / 0.40")
 
     def _on_detection_error(self, msg: str):
         self.is_monitoring = False
